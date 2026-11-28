@@ -31,9 +31,34 @@ def requantize(x, q, shift):
     return (int(x)*int(q)+(1 << (total_shift-1))) >> total_shift
 
 
+LANES = 4   # output channels per RTL MAC group (rtl/cnn_core.sv)
+
+
+def lane_layout(raw, regions):
+    """Interleave CONV_2D / FC weights for the LANES-wide MAC array.
+
+    TFLite stores them [out_channel][kernel position][in_channel].  The RTL
+    reads one 32-bit word per MAC cycle holding the weights of LANES
+    consecutive output channels for the same (kernel position, in_channel),
+    so each group of LANES output channels becomes [position][in][lane]:
+
+        new[wbase + g*per*LANES + j*LANES + l] = old[wbase + (g*LANES + l)*per + j]
+
+    The block keeps its size and offset, so biases and depthwise weights
+    (already [position][channel]) are untouched.  The ROM therefore no longer
+    equals constants.bin byte for byte; host readback sees this layout.
+    """
+    rom = bytearray(raw)
+    for wbase, oc, per in regions:
+        block = np.frombuffer(raw, dtype=np.uint8, count=oc * per, offset=wbase)
+        block = block.reshape(oc // LANES, LANES, per).transpose(0, 2, 1)
+        rom[wbase:wbase + oc * per] = block.tobytes()
+    return bytes(rom)
+
+
 def mem(path, values, bits=8):
     path.write_text(''.join(f'{int(v) & ((1 << bits)-1):0{bits//4}x}\n'
-                            for v in np.asarray(values).reshape(-1)), encoding='ascii')
+                            for v in np.asarray(values).reshape(-1)), encoding='ascii', newline='\n')
 
 
 def compile_profile():
@@ -53,6 +78,7 @@ def compile_profile():
     cases = []
     qparams = []
     descriptors = []
+    lane_regions = []   # (offset, oc, bytes per output channel) of CONV_2D / FC weights
     for n, op in enumerate(m['operators']):
         expected_kind = 'QUANTIZE' if n==0 else 'MEAN' if n==28 else 'FULLY_CONNECTED' if n==29 else 'DEPTHWISE_CONV_2D' if n%2==0 else 'CONV_2D'
         assert op['kind'] == expected_kind
@@ -82,6 +108,11 @@ def compile_profile():
             wb, bb = w['constant_offset'], b['constant_offset']
             weights = np.frombuffer(raw, dtype=np.int8, count=w['constant_bytes'], offset=wb)
             weights = weights.reshape(-1, oc).T if kind == 2 else weights.reshape(oc, -1)
+            # The RTL computes LANES consecutive output channels at once and
+            # reads their weights as one aligned 32-bit word.
+            assert oc % LANES == 0 and wb % 4 == 0, (n, oc, wb)
+            if kind in (1, 4):
+                lane_regions.append((wb, oc, w['constant_bytes'] // oc))
             bias = np.frombuffer(raw, dtype='<i4', count=oc, offset=bb).astype(np.int64)
             bound = np.abs(bias) + np.abs(weights.astype(np.int64)).sum(axis=1) * max(abs(-128-iz), abs(127-iz))
             assert np.all(bound <= 2147483647), 'int32 partial sum could overflow'
@@ -104,9 +135,10 @@ def compile_profile():
                 iw.bit_length()-1,ic.bit_length()-1,ow.bit_length()-1,oc.bit_length()-1]
         descriptors.append(dict(zip(fields.split(','), vals)))
         cases.append(f"{n}: begin " + ' '.join(f'{k} <= {v};' for k, v in zip(fields.split(','), vals)) + ' end')
-    (dest / 'cnn_profile.vh').write_text('case (layer)\n' + '\n'.join(cases) + '\ndefault: kind <= 7;\nendcase\n')
+    (dest / 'cnn_profile.vh').write_text('case (layer)\n' + '\n'.join(cases) + '\ndefault: kind <= 7;\nendcase\n', newline='\n')
     assert len(qparams) == 2740
     mem(dest / 'qparams.mem', qparams, 40)
+    raw = lane_layout(raw, lane_regions)
     mem(dest / 'weights.mem', np.frombuffer(raw,dtype='<u4'), 32)
     # Explicit true-dual-port 4 KiB banks avoid ROM duplication for readback
     # and prevent synthesis rounding the whole payload up to a 256 KiB bank.
@@ -132,10 +164,10 @@ def compile_profile():
     .CASCADEINA(1'b0),.CASCADEINB(1'b0),.CASCADEOUTA(),.CASCADEOUTB(),
     .INJECTDBITERR(1'b0),.INJECTSBITERR(1'b0),.DBITERR(),.SBITERR(),.ECCPARITY(),.RDADDRECC()
 );''')
-    (dest/'cnn_weight_banks.vh').write_text('\n'.join(banks)+'\n')
+    (dest/'cnn_weight_banks.vh').write_text('\n'.join(banks)+'\n', newline='\n')
     mem(dest / 'pixels.mem', np.asarray(m['input_pixel_lut'], dtype=np.int32)-128)
     (dest / 'profile.json').write_text(json.dumps(dict(model_sha256=m['model_sha256'], descriptors=descriptors,
-        qparam_count=len(qparams), configuration='fixed ROM; rebuild bitstream to change profile'), indent=2)+'\n')
+        qparam_count=len(qparams), configuration='fixed ROM; rebuild bitstream to change profile'), indent=2)+'\n', newline='\n')
     return m, descriptors
 
 
@@ -167,7 +199,9 @@ def fixtures(m, images, cifar_test=None):
     runner = interpreter(BUNDLE / 'model.tflite', preserve=True)
     runner.allocate_tensors()
     inp = runner.get_input_details()[0]
-    constants = np.frombuffer((BUNDLE / 'constants.bin').read_bytes(), dtype='<u4')
+    # Host readback returns the ROM as built (lane_layout), not constants.bin.
+    rom_words = [int(v, 16) for v in (ROOT / 'rtl/generated/weights.mem').read_text().split()]
+    constants = np.asarray(rom_words, dtype='<u4')
     mem(out / 'constants.mem', constants, 32)
     expected_scores = []
     for n, image in enumerate(samples):
@@ -180,21 +214,21 @@ def fixtures(m, images, cifar_test=None):
             flat.extend(a.reshape(-1).tolist())
         mem(out / f'golden_{n}.mem', flat)
         expected_scores.append(flat[-4:])
-    (out / 'count.txt').write_text(str(len(samples)))
+    (out / 'count.txt').write_text(str(len(samples)), newline='\n')
     c_images=[]
     for image in samples:
         flat_image=image.reshape(-1).tolist()
         c_images.append('{\n'+',\n'.join(','.join(str(v) for v in flat_image[i:i+32]) for i in range(0,len(flat_image),32))+'\n}')
     (out/'cnn_test_images.h').write_text('#ifndef CNN_TEST_IMAGES_H\n#define CNN_TEST_IMAGES_H\n'
         +f'#define CNN_TEST_IMAGE_COUNT {len(samples)}U\n'
-        +f'#define CNN_TEST_MODEL_CRC32 0x{zlib.crc32((BUNDLE/"constants.bin").read_bytes()):08x}U\n'
+        +f'#define CNN_TEST_MODEL_CRC32 0x{zlib.crc32(constants.tobytes()[:219592]):08x}U\n'
         +'static const signed char cnn_test_scores[CNN_TEST_IMAGE_COUNT][4] = {\n'
         +',\n'.join('{'+','.join(str(v) for v in scores)+'}' for scores in expected_scores)+'\n};\n'
         +'static const unsigned char cnn_test_images[CNN_TEST_IMAGE_COUNT][12288] = {\n'
-        +',\n'.join(c_images)+'\n};\n#endif\n')
+        +',\n'.join(c_images)+'\n};\n#endif\n', newline='\n')
     (out / 'metadata.json').write_text(json.dumps(dict(model_sha256=m['model_sha256'],
         raw_rgb_sha256=[hashlib.sha256(s.tobytes()).hexdigest() for s in samples],
-        tensor_bytes=len(flat),tensorflow='2.20.0', delegates=False), indent=2)+'\n')
+        tensor_bytes=len(flat),tensorflow='2.20.0', delegates=False), indent=2)+'\n', newline='\n')
     print(f'Compiled 30 operators; generated {len(samples)} image fixtures at {out}')
 
 
@@ -202,6 +236,9 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('--image', action='append', default=[])
     p.add_argument('--cifar-test', help='Trusted CIFAR-10 test_batch file; selects one image per deployed class')
+    p.add_argument('--rom-only', action='store_true',
+                   help='Regenerate rtl/generated only (no TensorFlow needed); skip the image fixtures')
     args = p.parse_args()
     manifest, _ = compile_profile()
-    fixtures(manifest, args.image, args.cifar_test)
+    if not args.rom_only:
+        fixtures(manifest, args.image, args.cifar_test)
