@@ -1,5 +1,16 @@
 // Fixed-profile sequential MobileNetV1-0.25 engine, 64x64 RGB.
 // All memories have registered reads. One 9x8 MAC, no floating point.
+//
+// The MAC loop is pipelined: ISSUE starts one MAC per cycle and the valid bits
+// v1..v4 carry it through
+//   T   ISSUE   source/weight addresses -> source_pointer/weight_pointer
+//   T+1 (read)  memories register the operands (1-cycle read latency)
+//   T+2 operand activation_reg/weight_reg (byte select and padding from T)
+//   T+3 product mac_product
+//   T+4 acc     acc += mac_product
+// After the last ISSUE of an output, DRAIN waits for the pipeline to empty
+// before requantization reads acc.  Every layer reads one buffer and writes
+// the other, so there are no read-after-write hazards inside the pipeline.
 module cnn_core #(
     parameter QPARAM_FILE="qparams.mem", PIXEL_FILE="pixels.mem"
 )(
@@ -15,9 +26,9 @@ module cnn_core #(
     output wire [14:0] trace_addr, output wire [7:0] trace_data
 );
     localparam IDLE=0, LOAD=1, INIT=2, BIAS=3, BWAIT=4, BGET=5,
-        ISSUE=6, WAIT_READ=7, MAC=8, STORE=9, NEXT=10,
+        ISSUE=6, DRAIN=7, STORE=9, NEXT=10,
         PIXEL=11, PWAIT=12, PLUT=13, PSTORE=14, FINISH=15,
-        RQMUL=16,RQCOMB=17,RQADD=18,RQHIGH=19,RQROUND=20,ACCUM=21,MULTIPLY=22,
+        RQMUL=16,RQCOMB=17,RQADD=18,RQHIGH=19,RQROUND=20,
         RQBIAS=23,RQCLAMP=24;
     reg [4:0] state;
     reg [4:0] layer;
@@ -42,6 +53,12 @@ module cnn_core #(
     reg [3:0] kernel_index;
     (* max_fanout=64 *) reg [14:0] output_pointer;
     reg pad_q;
+    // MAC pipeline: valid per stage, plus the issue-time padding flag and
+    // weight byte select delayed to line up with the read data.
+    reg v1,v2,v3,v4;
+    reg pad2;
+    reg [1:0] wsel2;
+    wire last_mac = ci+1 >= (kind==2 ? 1 : kind==3 ? 4 : ic) && kx+1>=kw && ky+1>=kh;
     reg signed [31:0] acc;
     reg signed [16:0] mac_product;
     reg signed [8:0] activation_reg;
@@ -128,16 +145,29 @@ module cnn_core #(
     reg signed [7:0] weight;
     always @* begin
         centered = $signed(source_q)-iz;
-        weight = $signed(param_q[weight_pointer[1:0]*8 +: 8]);
+        weight = $signed(param_q[wsel2*8 +: 8]);
     end
     always @(posedge clk) begin
         done <= 0;
+        // MAC pipeline stages T+1 .. T+4 (ISSUE below is stage T).
+        v1 <= 0;
+        v2 <= v1; pad2 <= pad_q; wsel2 <= weight_pointer[1:0];
+        v3 <= v2;
+        if (v2) begin
+            activation_reg <= kind==3 ? $signed(source_q)+9'sd128 : centered;
+            weight_reg <= kind==3 ? 8'sd1 : (!pad2 || kind==4) ? weight : 8'sd0;
+        end
+        v4 <= v3;
+        if (v3) mac_product <= activation_reg*weight_reg;
+        if (v4) acc <= acc+mac_product;
         if (reset) begin
             state<=IDLE; busy<=0; cycles<=0; layer<=0; idx<=0; ch<=0;
             qbase<=0; class_id<=0; output_pointer<=0;
+            v2<=0; v3<=0; v4<=0;
             for (integer i=0;i<4;i=i+1) scores[i]<=0;
         end else if (abort) begin
             busy<=0; state<=IDLE;
+            v2<=0; v3<=0; v4<=0;
         end else begin
             if (busy) cycles<=cycles+1;
             case(state)
@@ -168,34 +198,24 @@ module cnn_core #(
                     weight_base<=kind==2 ? wbase+ch : wbase+(ic==3 ? channel_kernel*3 : channel_kernel << lgic);
                     acc<=kind==3 ? 0 : $signed(param_q); ky<=0; kx<=0; ci<=0; state<=ISSUE;
                 end
+                // Pipeline stage T: one MAC per cycle until the last one of
+                // this output pixel/channel has been issued.
                 ISSUE: begin
                     source_pointer<=padding && kind!=3 && kind!=4 ? 0 : source_address;
                     weight_pointer<=weight_address;
                     pad_q<=padding;
-                    state<=WAIT_READ;
-                end
-                WAIT_READ: state<=MAC;
-                MAC: begin
-                    activation_reg <= kind==3 ? $signed(source_q)+9'sd128 : centered;
-                    weight_reg <= kind==3 ? 8'sd1 : (!pad_q || kind==4) ? weight : 8'sd0;
-                    state<=MULTIPLY;
-                end
-                MULTIPLY: begin
-                    mac_product <= activation_reg*weight_reg;
-                    state<=ACCUM;
-                end
-                ACCUM: begin
-                    acc<=acc+mac_product;
+                    v1<=1;
                     if(ci+1 < (kind==2 ? 1 : kind==3 ? 4 : ic)) ci<=ci+1;
                     else begin
                         ci<=0;
                         if(kx+1<kw) kx<=kx+1;
-                        else begin kx<=0; if(ky+1<kh) ky<=ky+1;
-                            else begin ky<=0; state<=kind==3 ? RQBIAS : RQMUL; end
-                        end
+                        else begin kx<=0; if(ky+1<kh) ky<=ky+1; else ky<=0; end
                     end
-                    if (!(ci+1 >= (kind==2 ? 1 : kind==3 ? 4 : ic) && kx+1>=kw && ky+1>=kh)) state<=ISSUE;
+                    if (last_mac) state<=DRAIN;
                 end
+                // Wait until only the final accumulate (v4) is left; acc holds
+                // the complete sum in the following state.
+                DRAIN: if(!v1 && !v2 && !v3) state<=kind==3 ? RQBIAS : RQMUL;
                 RQMUL: begin
                     p00 <= $signed({1'b0,acc[15:0]}) * $signed({1'b0,qp[15:0]});
                     p01 <= $signed({1'b0,acc[15:0]}) * $signed(qp[31:16]);

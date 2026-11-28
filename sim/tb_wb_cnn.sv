@@ -11,7 +11,11 @@ module tb_wb_cnn;
     reg [31:0] constants [0:54897];
     reg [31:0] image [0:3071];
     reg [7:0] golden [0:200000];
+    reg [7:0] expect_scores [0:3];       // TFLite scores (fixtures/scores_N.mem)
     integer checked=0,frame=0,count=1;
+    // +RECORD: frames >= 1 write their tensor stream to fixtures/golden_N.mem
+    // instead of comparing it (make the reference with the original RTL).
+    integer record=0,fd=0;
     string path;
     reg [31:0] q;
     task automatic transfer(input bit write_en,input [31:0] a,d,output [31:0] r);
@@ -30,13 +34,15 @@ module tb_wb_cnn;
         transfer(1,a,d,unused);
     endtask
     always @(posedge clk) if(dut.core.trace_valid) begin
-        if(dut.core.trace_data !== golden[checked])
+        if(fd!=0) $fwrite(fd,"%02x\n",dut.core.trace_data);
+        else if(dut.core.trace_data !== golden[checked])
             $fatal(1,"frame=%0d layer=%0d addr=%0d expected=%h actual=%h flat=%0d",
                 frame,dut.core.trace_layer,dut.core.trace_addr,golden[checked],dut.core.trace_data,checked);
         checked=checked+1;
     end
     initial begin
         if($value$plusargs("COUNT=%d",count)) begin end
+        if($test$plusargs("RECORD")) record=1;
         $readmemh("fixtures/constants.mem",constants);
         repeat(8) @(negedge clk); reset=0;
         transfer(0,0,0,q); if(q!==32'h434e4e33) $fatal(1,"ID %h",q);
@@ -60,7 +66,10 @@ module tb_wb_cnn;
         wr(12,3);
         for(frame=0;frame<count;frame=frame+1) begin
             path=$sformatf("fixtures/image_%0d.mem",frame); $readmemh(path,image);
-            path=$sformatf("fixtures/golden_%0d.mem",frame); $readmemh(path,golden);
+            path=$sformatf("fixtures/golden_%0d.mem",frame);
+            if(record && frame>0) begin fd=$fopen(path,"w"); if(fd==0) $fatal(1,"cannot write %s",path); end
+            else $readmemh(path,golden);
+            path=$sformatf("fixtures/scores_%0d.mem",frame); $readmemh(path,expect_scores);
             checked=0;
             for(integer i=0;i<3072;i=i+1) wr(4096+i*4,image[i]);
             wr(4,1);
@@ -73,9 +82,12 @@ module tb_wb_cnn;
             transfer(0,8,0,q); if(q[2:0]!==2) $fatal(1,"completion status %h",q);
             for(integer i=0;i<4;i=i+1) begin
                 transfer(0,256+i*4,0,q);
-                if($signed(q)!=$signed(golden[checked-4+i])) $fatal(1,"score %0d",i);
+                if($signed(q)!=$signed(expect_scores[i]))
+                    $fatal(1,"frame %0d score %0d: %0d, TFLite %0d",frame,i,$signed(q[7:0]),$signed(expect_scores[i]));
             end
-            $display("FRAME %0d PASS: %0d tensor bytes, %0d cycles",frame,checked,dut.cycles);
+            if(fd!=0) begin $fclose(fd); fd=0; end
+            $display("FRAME %0d PASS: %0d tensor bytes %s, %0d cycles",frame,checked,
+                (record && frame>0) ? "recorded" : "match",dut.cycles);
             wr(16,3); if(irq) $fatal(1,"IRQ W1C");
         end
         $display("TEST PASSED"); $finish;
