@@ -36,12 +36,16 @@ module tb_wb_cnn;
         reg [31:0] unused;
         transfer(1,a,d,unused);
     endtask
+    // trace_bytes bytes per event: 4 (one word) in layer 0, else 1
     always @(posedge clk) if(dut.core.trace_valid) begin
-        if(fd!=0) $fwrite(fd,"%02x\n",dut.core.trace_data);
-        else if(dut.core.trace_data !== golden[checked])
-            $fatal(1,"frame=%0d layer=%0d addr=%0d expected=%h actual=%h flat=%0d",
-                frame,dut.core.trace_layer,dut.core.trace_addr,golden[checked],dut.core.trace_data,checked);
-        checked=checked+1;
+        for(integer b=0;b<dut.core.trace_bytes;b=b+1) begin
+            if(fd!=0) $fwrite(fd,"%02x\n",dut.core.trace_data[b*8 +: 8]);
+            else if(dut.core.trace_data[b*8 +: 8] !== golden[checked])
+                $fatal(1,"frame=%0d layer=%0d addr=%0d expected=%h actual=%h flat=%0d",
+                    frame,dut.core.trace_layer,dut.core.trace_addr+b,golden[checked],
+                    dut.core.trace_data[b*8 +: 8],checked);
+            checked=checked+1;
+        end
     end
     initial begin
         if($value$plusargs("COUNT=%d",count)) begin end
