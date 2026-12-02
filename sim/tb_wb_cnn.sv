@@ -3,11 +3,14 @@ module tb_wb_cnn;
     reg clk=0,reset=1,cyc=0,stb=0,we=0;
     reg [31:0] addr=0,data=0;
     reg [3:0] sel=15;
+    reg px_we=0;                         // hardware image stream (odd frames)
+    reg [31:0] px_word=0;
     wire ack,irq;
     wire [31:0] rd;
     always #5 clk=~clk;
     wb_cnn dut(.i_clk(clk),.i_reset(reset),.i_wb_cyc(cyc),.i_wb_stb(stb),.i_wb_we(we),
-        .i_wb_addr(addr),.i_wb_data(data),.i_wb_sel(sel),.o_wb_ack(ack),.o_wb_data(rd),.o_irq(irq));
+        .i_wb_addr(addr),.i_wb_data(data),.i_wb_sel(sel),.o_wb_ack(ack),.o_wb_data(rd),.o_irq(irq),
+        .i_px_we(px_we),.i_px_word(px_word));
     reg [31:0] constants [0:54897];
     reg [31:0] image [0:3071];
     reg [7:0] golden [0:200000];
@@ -71,9 +74,21 @@ module tb_wb_cnn;
             else $readmemh(path,golden);
             path=$sformatf("fixtures/scores_%0d.mem",frame); $readmemh(path,expect_scores);
             checked=0;
-            for(integer i=0;i<3072;i=i+1) wr(4096+i*4,image[i]);
+            if(frame%2) begin
+                // Odd frames: load through the stream port (one word every 8 clocks)
+                for(integer i=0;i<3072;i=i+1) begin
+                    @(negedge clk); px_we=1; px_word=image[i];
+                    @(negedge clk); px_we=0;
+                    repeat(6) @(negedge clk);
+                end
+                repeat(4) @(negedge clk);
+            end else
+                for(integer i=0;i<3072;i=i+1) wr(4096+i*4,image[i]);
             wr(4,1);
             if(frame==0) begin
+                // A stream word while busy is dropped (else the next START fails).
+                @(negedge clk); px_we=1; px_word=32'hdeadbeef;
+                @(negedge clk); px_we=0;
                 // Protected write must ACK promptly without damaging inference.
                 wr(4096,0); transfer(0,28,0,q); if(q!=3) $fatal(1,"busy write");
                 wr(16,2);

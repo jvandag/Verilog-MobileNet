@@ -1,6 +1,10 @@
 // Wishbone slave at region 5. Byte offsets follow docs/hardware-plan.md.
 // Weights and configuration are compiled into ROM; writes are rejected.
 // Load raw RGB in ascending, full-word order before START. No model load is needed.
+// i_px_we/i_px_word: the same load from a hardware stream (the ESP32 link's
+// downscaler): each word goes to the next image address, exactly as an
+// ascending host write would, so START's 12,288-byte check covers it too.
+// Words arriving while busy or after a full image are dropped.
 module wb_cnn #(
     parameter QPARAM_FILE="qparams.mem", PIXEL_FILE="pixels.mem"
 )(
@@ -8,7 +12,8 @@ module wb_cnn #(
     input wire [31:0] i_wb_addr,i_wb_data,
     input wire [3:0] i_wb_sel,
     output reg o_wb_ack, output reg [31:0] o_wb_data,
-    output wire o_irq
+    output wire o_irq,
+    input wire i_px_we, input wire [31:0] i_px_word
 );
     reg [1:0] phase;
     reg [15:0] addr;
@@ -31,10 +36,16 @@ module wb_cnn #(
     wire image_access = addr>=16'h1000 && addr<16'h4000;
     wire param_access = addr==16'h34 && pa<219592 && pa[1:0]==0;
     wire image_host_en = execute && image_access && !busy && !i_reset && addr[1:0]==0;
+    // Stream words wait out a host access cycle (phase 1), which can also
+    // change image_loaded.
+    reg px_pend;
+    reg [31:0] px_data;
+    wire px_go = px_pend && phase!=1 && !busy && image_loaded<12288;
     wire param_host_en = execute && param_access && !busy && !i_reset;
     cnn_ram #(.WORDS(3072)) image_ram (
-        .clk(i_clk),.host_en(image_host_en),.host_we(we ? sel : 4'b0),
-        .host_addr({2'b0,addr}-18'h1000),.host_data(data),.host_q(host_image),
+        .clk(i_clk),.host_en(image_host_en || px_go),.host_we(px_go ? 4'hf : we ? sel : 4'b0),
+        .host_addr(px_go ? image_loaded[17:0] : {2'b0,addr}-18'h1000),
+        .host_data(px_go ? px_data : data),.host_q(host_image),
         .core_addr(ia),.core_we(iw),.core_data(id),.core_word(unused),.core_q(iq));
     cnn_weights parameter_rom (
         .clk(i_clk),.host_en(param_host_en),.host_addr(pa[17:0]),.host_q(host_param),
@@ -52,8 +63,11 @@ module wb_cnn #(
         o_wb_ack<=0; start<=0; abort<=0;
         if(i_reset) begin
             phase<=0; o_wb_data<=0; model_valid<=1; irq_enable<=0; irq_status<=0;
-            error_code<=0; pa<=0; image_loaded<=0;
+            error_code<=0; pa<=0; image_loaded<=0; px_pend<=0;
         end else begin
+            if(i_px_we) begin px_pend<=1; px_data<=i_px_word; end
+            else if(px_pend && phase!=1) px_pend<=0;
+            if(px_go) image_loaded<=image_loaded+4;
             if(!i_wb_cyc) phase<=0;
             else case(phase)
                 0: if(i_wb_stb) begin addr<=i_wb_addr[15:0]; data<=i_wb_data; sel<=i_wb_sel; we<=i_wb_we; phase<=1; end
