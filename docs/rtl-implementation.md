@@ -2,42 +2,51 @@
 
 The implementation is in `rtl/`: `wb_cnn.sv`, `cnn_core.sv`, `cnn_ram.sv`, and
 `cnn_weights.sv`.
-It implements the 30-operator integer graph using synchronous memories and an
-8-lane MAC array. `tools/compile_hardware.py` generates the profile include,
+It implements the 30-operator integer graph using synchronous memories and a
+16-lane × 8-pixel MAC array. `tools/compile_hardware.py` generates the profile include,
 per-channel Q31 ROM (`qparams.mem`), bias ROM (`biases.mem`), pixel LUT,
 diagnostic `weights.mem`, and hard-coded BRAM initialization parameters in
 `cnn_weight_banks.vh` under `rtl/generated/`.
 
 ## Engine (`cnn_core.sv`)
 
-One 128×128 image takes **1,678,363 clocks** in RTL simulation
-(11.19 ms at 150 MHz).
+One 128×128 image takes **116,974 clocks** in RTL simulation
+(0.78 ms at 150 MHz; the previous 8-lane core took 1,678,363).
 
-- **8 lanes.** Each output position is computed in groups of 8 consecutive
-  output channels. Per clock the lanes share one 64-bit weight-ROM word and
-  either one broadcast activation byte (CONV_2D, FC) or one 64-bit activation
-  word holding the 8 channels (DEPTHWISE, MEAN). The compiler interleaves
-  CONV_2D/FC weights so the 8 lanes' weights for one (kernel position, input
-  channel) are one aligned word; the 4-output FC uses 4 lanes (half a word).
+- **16 lanes × 8 pixels = 128 MACs.** Each MAC cycle computes 16 consecutive
+  output channels of 8 output pixels (row-major `n0..n0+7`; MEAN and FC have
+  one output pixel). The 8 pixel slots share one 128-bit weight word and each
+  reads its own activations: one byte broadcast to its 16 lanes (CONV_2D, FC)
+  or a 128-bit word holding the 16 channels (DEPTHWISE, MEAN). The compiler
+  interleaves CONV_2D/FC weights in groups of 16 output channels (8 for the
+  first CONV_2D, 4 for the FC). The MACs are DSP48E1 slices.
+- **Banked activations.** Each activation buffer is 8 banks of 512 × 128 bits:
+  pixel `n` of a tensor is in bank `n % 8`, row `(n / 8) * W + c / 16`
+  (`W = max(1, channels / 16)` words per pixel). Output slot `s` always writes
+  bank `s`. A crossbar routes each slot's read row to its bank; for every layer
+  and kernel tap the 8 slots hit 8 different banks, except a stride-2
+  DEPTHWISE (inputs at columns `2x + kx` fall on 4 banks), which runs each
+  8-pixel group as two passes of 4 slots.
+- **No QUANTIZE pass.** The first CONV_2D reads the raw image from 8
+  word-interleaved dual-port banks: 16 consecutive words per clock hold all
+  8 slots' bytes (6 bytes apart), and the pixel LUT is applied on the way into
+  the MACs. The image RAM is never written while busy.
 - **No gaps between groups.** Counters issue the next group's first MAC right
   after the previous group's last. Accumulators start from zero; the bias is
   added in the requantizer from a LUT ROM indexed like `qparams`. When a group
-  finishes, its 8 sums go into a shift register that feeds the requantizer
-  one lane per clock while the next group accumulates. Every group spans at
-  least 8 clocks. MEAN now reduces 16 samples per output channel.
-- **Pipelined for 150 MHz.** Addresses are computed in three stages, both
-  BRAM output registers are used, the 54-bank weight mux is split into two
-  registered stages (8:1 per group of banks, then 7:1), and the
-  requantizer has 13 stages. Between layers the pipeline drains, since each
-  layer reads the buffer the previous one wrote.
-- **Layer 0** maps the raw image through the pixel LUT one 32-bit word per
-  clock and writes it back through the image RAM's host port, which `wb_cnn`
-  hands to the engine while busy.
+  finishes, each slot's 16 sums go into two shift registers feeding 16
+  requantizers (two per slot) one lane per clock while the next group
+  accumulates. The requantizers run in lockstep and share two qparam/bias
+  lookups. Every group spans at least 8 clocks.
+- **Pipelined for 150 MHz.** Four address stages (per-slot position, input
+  pixel, bank and row, crossbar), both BRAM output registers, the slot/bank
+  mux, a byte-select stage, and the 13-stage requantizer. Between layers the
+  pipeline drains, since each layer reads the buffer the previous one wrote.
 
-The weight ROM uses 54 RAMB36E1 primitives with a 4-clock read latency
-shared by the engine and idle-time host readback. The activation buffers
-are 8192 × 64 and 4096 × 64 with byte writes. Image RAM is 12288 × 32.
-`qparams`, `biases` and the pixel LUT are LUT ROMs.
+The weight ROM uses 54 RAMB36E1 primitives in two sets of 27: E holds the
+even 64-bit words and O the odd ones, so any 8-byte aligned 128-bit read
+takes one word from each. Read latency is 5 clocks, shared by the engine and
+idle-time host readback. `qparams`, `biases` and the pixel LUT are LUT ROMs.
 
 This release compiles both weights/biases and graph configuration into the bitstream.
 `CONFIG_BYTES` reads zero; CFG_ADDR/CFG_DATA are unsupported. To retrain, rerun
@@ -65,17 +74,19 @@ untrusted file. Generated fixtures, metadata and logs are under ignored `build/`
 
 The self-checking xsim testbench reads back all 54,898 initialized ROM words
 through Wishbone, checks ROM write protection, writes raw RGB through the IMAGE window,
-starts inference, compares every intermediate byte in NHWC order (the engine's
-trace output gives 4 bytes per event in layer 0, 1 byte after), and verifies
-final scores and sticky interrupts. It also checks masked writes, cancelled
+starts inference, checks every byte the engine stores (up to 16 per clock) at
+its NHWC position in the golden stream and that each is stored exactly once
+(layer 0 is folded into the first CONV_2D and never stored: 411,908 bytes per
+image), and verifies final scores and sticky interrupts. It also checks masked writes, cancelled
 requests, START without a complete image and busy protection. Mismatches stop at the first
 image/layer/address with expected and actual bytes. Add each failing image to
 the regression invocation before fixing RTL; regenerate goldens only from the
 software oracle. Class agreement alone is not acceptance.
 
 The runner first reads **every 64-bit word of the actual 54 RAMB36E1 banks**
-through the read port, alternating between the two ends of the ROM so that
-every read changes bank and mux group, and checks the 4-clock latency.
+through the 128-bit read port, alternating between the two ends of the ROM so
+that every read changes bank and mux group, at even and odd word addresses,
+and checks the 5-clock latency.
 Long image inference then uses a cycle-equivalent ROM model selected
 only by `CNN_FAST_SIM`. Pass `-PrimitiveInference` to run the complete image test
 with the much slower Xilinx primitive models instead. Synthesis always uses the
@@ -96,8 +107,8 @@ or unsupported graph options. No floating-point arithmetic exists in RTL.
 ## Host contract
 
 Use the MMIO offsets in `hardware-plan.md`, with the fixed-ROM exception above.
-PARAM_DATA reads take about 8 clocks (the ROM's 4-clock latency). Host
-readback returns the ROM as built, in the 8-lane layout.
+PARAM_DATA reads take about 9 clocks (the ROM's 5-clock latency). Host
+readback returns the ROM as built, in the 16-lane layout.
 Read ID `0x434e4e34`. MODEL_VALID is set immediately after reset because weights,
 biases, requantization and the graph are built in. No program needs to load or
 commit weights. MODEL_COMMIT (4) is retained as a harmless compatibility command.
@@ -110,7 +121,8 @@ For each image, write all 12,288 IMAGE words from offset `0x1000` through
 through IRQ_STATUS (W1C), then START (1). Image byte enables work,
 but the completeness counters require ascending full-word loading; partial or
 out-of-order image writes require restarting the complete image load.
-Image preprocessing is in place: always reload raw RGB before another START.
+The engine only reads the raw image, but START still requires a complete new
+load (the completeness counter restarts at START).
 
 The image can also come from hardware: `wb_cnn` has a stream input
 (`i_px_we`, `i_px_word`, first byte in [7:0]). Each word goes to the next image

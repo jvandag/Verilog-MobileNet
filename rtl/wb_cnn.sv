@@ -5,9 +5,10 @@
 // downscaler): each word goes to the next image address, exactly as an
 // ascending host write would, so START's 49,152-byte check covers it too.
 // Words arriving while busy or after a full image are dropped.
-// While busy the engine owns the weight ROM's read port and the image RAM's
-// host port (layer 0 writes the preprocessed image back through it).
-// PARAM_DATA reads wait for the ROM's 4-clock latency (about 8 clocks per
+// While busy the engine owns the weight ROM's read port and both ports of
+// the image RAM (it reads the raw image; the input LUT is applied on the
+// way into the MACs, so the image RAM is never written while busy).
+// PARAM_DATA reads wait for the ROM's 5-clock latency (about 9 clocks per
 // access in all).
 module wb_cnn #(
     parameter QPARAM_FILE="qparams.mem", BIAS_FILE="biases.mem", PIXEL_FILE="pixels.mem"
@@ -35,10 +36,11 @@ module wb_cnn #(
     wire [31:0] cycles;
     wire [1:0] class_id;
     wire signed [7:0] scores [0:3];
-    wire [17:0] ia,ca,iwa;
-    wire iw;
-    wire [31:0] iwd,iq,host_image;
-    wire [63:0] cq;
+    wire [7:0][10:0] ia,ib;
+    wire [7:0][31:0] iqa,iqb;
+    wire [17:0] ca;
+    wire [31:0] host_image;
+    wire [127:0] cq;
     reg [17:0] rom_haddr;            // host readback address (while idle)
     reg [2:0] rom_wait;
     reg rom_half;
@@ -53,19 +55,18 @@ module wb_cnn #(
     reg [31:0] px_data;
     wire px_go = px_pend && phase!=1 && !busy && img_next!=16'hd000;
     wire [17:0] px_addr = {2'b0,img_next}-18'h1000;
-    cnn_ram #(.WORDS(12288)) image_ram (
-        .clk(i_clk),.host_en(busy ? iw : image_host_en || px_go),
-        .host_we(busy ? {4{iw}} : px_go ? 4'hf : we ? sel : 4'b0),
-        .host_addr(busy ? iwa : px_go ? px_addr : {2'b0,addr}-18'h1000),
-        .host_data(busy ? iwd : px_go ? px_data : data),.host_q(host_image),
-        .core_addr(ia),.core_q(iq));
+    cnn_ram image_ram (
+        .clk(i_clk),.busy(busy),.host_en(image_host_en || px_go),
+        .host_we(px_go ? 4'hf : we ? sel : 4'b0),
+        .host_addr(px_go ? px_addr : {2'b0,addr}-18'h1000),
+        .host_data(px_go ? px_data : data),.host_q(host_image),
+        .core_a_addr(ia),.core_b_addr(ib),.core_a_q(iqa),.core_b_q(iqb));
     cnn_weights parameter_rom (.clk(i_clk),.addr(busy ? ca : rom_haddr),.q(cq));
     cnn_core #(.QPARAM_FILE(QPARAM_FILE),.BIAS_FILE(BIAS_FILE),.PIXEL_FILE(PIXEL_FILE)) core (
         .clk(i_clk),.reset(i_reset),.start(start),.abort(abort),.busy(busy),.done(done),
         .cycles(cycles),.class_id(class_id),.scores(scores),
-        .image_addr(ia),.image_q(iq),.image_we(iw),.image_waddr(iwa),.image_wdata(iwd),
-        .param_addr(ca),.param_q(cq),
-        .trace_valid(),.trace_layer(),.trace_addr(),.trace_bytes(),.trace_data());
+        .image_a_addr(ia),.image_b_addr(ib),.image_a_q(iqa),.image_b_q(iqb),
+        .param_addr(ca),.param_q(cq));
     assign o_irq = |(irq_enable & irq_status);
     task automatic fault(input [31:0] code);
         begin error_code<=code; irq_status[1]<=1; end
@@ -86,9 +87,9 @@ module wb_cnn #(
                     phase<=2;
                     read_image<=image_access && !busy;
                     read_param<=param_access && !busy;
-                    // ROM readback: address now, data 4 clocks later
+                    // ROM readback: address now, data 5 clocks later
                     rom_haddr<=pa[17:0]; rom_half<=pa[2];
-                    rom_wait<=(!we && param_access && !busy) ? 3'd4 : 3'd0;
+                    rom_wait<=(!we && param_access && !busy) ? 3'd5 : 3'd0;
                     if(!we && param_access && busy) fault(3);
                     if(addr[1:0]!=0) fault(1);
                     else if(image_access) begin
