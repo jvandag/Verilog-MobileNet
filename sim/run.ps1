@@ -1,4 +1,4 @@
-param([string]$VivadoBin=$env:VIVADO_BIN, [int]$Count=0, [switch]$PrimitiveInference)
+param([string]$VivadoBin=$env:VIVADO_BIN, [int]$Count=0, [switch]$PrimitiveInference, [switch]$Record)
 $ErrorActionPreference='Stop'
 if (!$VivadoBin) { throw 'Set VIVADO_BIN to the Vivado bin directory' }
 $root=Split-Path $PSScriptRoot
@@ -25,6 +25,8 @@ try {
     Copy-Item "$root/rtl/generated/*.mem" . -Force
     & "$VivadoBin/xelab.bat" tb_wb_cnn glbl -s $cnnSnapshot -debug typical -L unisims_ver
     if($LASTEXITCODE) {throw 'xelab failed'}
-    & "$VivadoBin/xsim.bat" $cnnSnapshot -runall -testplusarg "`"COUNT=$Count`""
+    $plusargs=@('-testplusarg',"`"COUNT=$Count`"")
+    if($Record) {$plusargs+=@('-testplusarg','RECORD')}
+    & "$VivadoBin/xsim.bat" $cnnSnapshot -runall @plusargs
     if($LASTEXITCODE -or !(Select-String -Path xsim.log -Pattern 'TEST PASSED' -Quiet)) {throw 'xsim failed'}
 } finally {Pop-Location}
