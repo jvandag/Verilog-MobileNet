@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-BUNDLE = ROOT / 'models/mobilenet025-cifar4/integer'
+BUNDLE = ROOT / 'models/mobilenet025-animals128-seed7/integer'
 
 
 def multiplier(scale):
@@ -69,10 +69,10 @@ def compile_profile():
     raw = (BUNDLE / 'constants.bin').read_bytes()
     assert hashlib.sha256(raw).hexdigest() == m['constants_sha256']
     assert hashlib.sha256((BUNDLE / 'model.tflite').read_bytes()).hexdigest() == m['model_sha256']
-    assert m['input_shape'] == [1, 64, 64, 3] and len(m['operators']) == 30
+    assert m['input_shape'] == [1, 128, 128, 3] and len(m['operators']) == 30
     assert m['constant_bytes'] == len(raw) == 219592
     assert m['classes'] == ['bird','cat','dog','horse']
-    assert m['macs_per_image'] == 3329536
+    assert m['macs_per_image'] == 13315072
     assert len(m['input_pixel_lut']) == 256 and all(0 <= v <= 255 for v in m['input_pixel_lut'])
     t = {v['index']: v for v in m['tensors']}
     dest = ROOT / 'rtl/generated'
@@ -95,7 +95,7 @@ def compile_profile():
         oh, ow, oc = osh[1:] if len(osh) == 4 else (1, 1, osh[-1])
         src = 0 if n <= 1 else (1 if n % 2 == 0 else 2)
         dst = 0 if n == 0 else (1 if n % 2 else 2)
-        assert oh * ow * oc <= [12288, 16384, 8192][dst]
+        assert oh * ow * oc <= [49152, 65536, 32768][dst]
         kh = kw = stride = 1
         wb = bb = 0
         qb = len(qparams)
@@ -130,7 +130,7 @@ def compile_profile():
             else:
                 assert op['fused_activation'] == 'NONE'
         elif kind == 3:
-            assert (ih, iw) == (2, 2) and inp['scales'] == out['scales'] and iz == oz == -128
+            assert (ih, iw) == (4, 4) and inp['scales'] == out['scales'] and iz == oz == -128
         else:
             assert inp['scales'] == out['scales'] and iz - oz == 128
         py = max(0, (oh-1)*stride+kh-ih)//2 if kind in (1, 2) else 0
@@ -189,7 +189,7 @@ def fixtures(m, images, cifar_test=None):
     out.mkdir(parents=True, exist_ok=True)
     samples = [np.load(BUNDLE / 'trace.npz')['raw_rgb']]
     if not images and not cifar_test:
-        images = [ROOT / 'sim/images' / f'{name}.png' for name in m['classes']]
+        images = [ROOT / 'sim/images/animals128' / f'{name}.png' for name in m['classes']]
     if cifar_test:
         import pickle
         # Only use the trusted CIFAR-10 Python distribution's test_batch file.
@@ -200,11 +200,13 @@ def fixtures(m, images, cifar_test=None):
         for label in (2,3,5,7):
             index = int(np.where(labels == label)[0][0])
             samples.append(np.asarray(Image.fromarray(rgb[index]).resize(
-                (64,64), Image.Resampling.BILINEAR), dtype=np.uint8)[None])
+                (128,128), Image.Resampling.BILINEAR), dtype=np.uint8)[None])
     for filename in images:
         with Image.open(filename) as im:
-            samples.append(np.asarray(ImageOps.exif_transpose(im).convert('RGB').resize(
-                (64, 64), Image.Resampling.BILINEAR), dtype=np.uint8)[None])
+            im = ImageOps.exif_transpose(im).convert('RGB')
+            if im.size != (128, 128):
+                raise ValueError(f"Expected a preprocessed 128x128 CNN input: {filename}")
+            samples.append(np.asarray(im, dtype=np.uint8)[None])
     runner = interpreter(BUNDLE / 'model.tflite', preserve=True)
     runner.allocate_tensors()
     inp = runner.get_input_details()[0]
@@ -222,6 +224,7 @@ def fixtures(m, images, cifar_test=None):
             a = runner.get_tensor(op['outputs'][0])
             flat.extend(a.reshape(-1).tolist())
         mem(out / f'golden_{n}.mem', flat)
+        mem(out / f'scores_{n}.mem', flat[-4:])
         expected_scores.append(flat[-4:])
     (out / 'count.txt').write_text(str(len(samples)), newline='\n')
     c_images=[]
@@ -233,7 +236,7 @@ def fixtures(m, images, cifar_test=None):
         +f'#define CNN_TEST_MODEL_CRC32 0x{zlib.crc32(constants.tobytes()[:219592]):08x}U\n'
         +'static const signed char cnn_test_scores[CNN_TEST_IMAGE_COUNT][4] = {\n'
         +',\n'.join('{'+','.join(str(v) for v in scores)+'}' for scores in expected_scores)+'\n};\n'
-        +'static const unsigned char cnn_test_images[CNN_TEST_IMAGE_COUNT][12288] = {\n'
+        +'static const unsigned char cnn_test_images[CNN_TEST_IMAGE_COUNT][49152] = {\n'
         +',\n'.join(c_images)+'\n};\n#endif\n', newline='\n')
     (out / 'metadata.json').write_text(json.dumps(dict(model_sha256=m['model_sha256'],
         raw_rgb_sha256=[hashlib.sha256(s.tobytes()).hexdigest() for s in samples],

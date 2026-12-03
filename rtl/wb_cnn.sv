@@ -3,7 +3,7 @@
 // Load raw RGB in ascending, full-word order before START. No model load is needed.
 // i_px_we/i_px_word: the same load from a hardware stream (the ESP32 link's
 // downscaler): each word goes to the next image address, exactly as an
-// ascending host write would, so START's 12,288-byte check covers it too.
+// ascending host write would, so START's 49,152-byte check covers it too.
 // Words arriving while busy or after a full image are dropped.
 // While busy the engine owns the weight ROM's read port and the image RAM's
 // host port (layer 0 writes the preprocessed image back through it).
@@ -28,7 +28,7 @@ module wb_cnn #(
     reg model_valid,start,abort;
     reg [1:0] irq_enable,irq_status;
     reg [31:0] error_code;
-    // next IMAGE byte offset expected (0x1000 = none loaded, 0x4000 = complete);
+    // next IMAGE byte offset expected (0x1000 = none loaded, 0xD000 = complete);
     // kept in address form so a write only needs an equality compare
     reg [15:0] img_next;
     wire busy,done;
@@ -44,16 +44,16 @@ module wb_cnn #(
     reg rom_half;
     wire [31:0] host_param = rom_half ? cq[63:32] : cq[31:0];
     wire execute = phase==1 && i_wb_cyc;
-    wire image_access = addr>=16'h1000 && addr<16'h4000;
+    wire image_access = addr>=16'h1000 && addr<16'hd000;
     wire param_access = addr==16'h34 && pa<219592 && pa[1:0]==0;
     wire image_host_en = execute && image_access && !busy && !i_reset && addr[1:0]==0;
     // Stream words wait out a host access cycle (phase 1), which can also
     // change img_next.
     reg px_pend;
     reg [31:0] px_data;
-    wire px_go = px_pend && phase!=1 && !busy && img_next!=16'h4000;
+    wire px_go = px_pend && phase!=1 && !busy && img_next!=16'hd000;
     wire [17:0] px_addr = {2'b0,img_next}-18'h1000;
-    cnn_ram #(.WORDS(3072)) image_ram (
+    cnn_ram #(.WORDS(12288)) image_ram (
         .clk(i_clk),.host_en(busy ? iw : image_host_en || px_go),
         .host_we(busy ? {4{iw}} : px_go ? 4'hf : we ? sel : 4'b0),
         .host_addr(busy ? iwa : px_go ? px_addr : {2'b0,addr}-18'h1000),
@@ -104,7 +104,7 @@ module wb_cnn #(
                             else if(data==4) model_valid<=1; // built-in profile is already committed
                             else if(data==1) begin
                                 if(!model_valid) fault(4);
-                                else if(irq_status!=0 || img_next!=16'h4000) fault(5);
+                                else if(irq_status!=0 || img_next!=16'hd000) fault(5);
                                 else begin start<=1; img_next<=16'h1000; end
                             end else fault(2);
                         16'h0c: if(sel[0]) irq_enable<=data[1:0];
@@ -130,7 +130,7 @@ module wb_cnn #(
                         if(read_image) o_wb_data<=host_image;
                         else if(read_param) o_wb_data<=host_param;
                         else case(addr)
-                            0: o_wb_data<=32'h434e4e33;
+                            0: o_wb_data<=32'h434e4e34;
                             8: o_wb_data<={28'b0,model_valid,irq_status[1],irq_status[0],busy};
                             12: o_wb_data<={30'b0,irq_enable};
                             16: o_wb_data<={30'b0,irq_status};
@@ -138,7 +138,7 @@ module wb_cnn #(
                             24: o_wb_data<=cycles;
                             28: o_wb_data<=error_code;
                             32: o_wb_data<=219592;
-                            36: o_wb_data<=12288;
+                            36: o_wb_data<=49152;
                             40: o_wb_data<=4;
                             44: o_wb_data<=0; // configuration is fixed in this bitstream
                             48: o_wb_data<=pa;

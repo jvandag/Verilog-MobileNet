@@ -8,7 +8,7 @@ See https://storage.googleapis.com/openimages/web/download_v7.html.
 The output contains lossless PNGs under {320,64,128}/{split}/{class}/.
 The 320-pixel crops are square, centered on the annotated object, and resized
 with Lanczos when needed. The smaller PNGs both model the uploader's default
-RGB565 path. The 128-pixel area resize is a software reference for future RTL.
+RGB565 path. The 128-pixel area resize matches the FPGA downscaler.
 The manifest records pairing, crop coordinates, and source photo attribution.
 """
 

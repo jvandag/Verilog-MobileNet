@@ -1,4 +1,4 @@
-// Fixed-profile MobileNetV1-0.25 engine, 64x64 RGB.
+// Fixed-profile MobileNetV1-0.25 engine, 128x128 RGB.
 // All memories have registered reads. Eight 9x8 MAC lanes, no floating point.
 //
 // Lanes: each output position is computed in groups of LANES=8 consecutive
@@ -16,9 +16,8 @@
 // requantizer adds the bias (LUT ROM, indexed like qparams).  When a group's
 // last MAC has been accumulated, the eight sums are copied into a shift
 // register that feeds the requantizer one lane per clock while the next
-// group accumulates.  Every group spans at least 8 clocks (MEAN, the only
-// shorter one, gets idle clocks), so the shift register is always empty in
-// time.  Between layers the whole pipeline drains, because each layer reads
+// group accumulates. Every group spans at least 8 clocks, so the shift register
+// is always empty in time. Between layers the whole pipeline drains, since each layer reads
 // the buffer the previous one wrote.
 //
 // Pipeline (edges after the counters issue a MAC):
@@ -48,7 +47,7 @@ module cnn_core #(
     output reg [17:0] param_addr, input wire [63:0] param_q,
     // simulation trace: trace_bytes bytes (1, or 4 for layer 0) in trace_data
     output wire trace_valid, output wire [4:0] trace_layer,
-    output wire [14:0] trace_addr, output wire [2:0] trace_bytes, output wire [31:0] trace_data
+    output wire [15:0] trace_addr, output wire [2:0] trace_bytes, output wire [31:0] trace_data
 );
     localparam IDLE=0, LOAD=1, PREP1=2, PREP2=3, PREP3=4, RUN=5, RUN0=6, WAIT=7, FINISH=8;
     reg [3:0] state;
@@ -56,7 +55,7 @@ module cnn_core #(
     // layer profile (cnn_profile.vh)
     reg [2:0] kind;
     reg [1:0] src_bank,dst_bank,kh,kw,stride,pady,padx;
-    reg [6:0] ih,iw,oh,ow;
+    reg [7:0] ih,iw,oh,ow;
     reg [8:0] ic,oc;
     reg signed [8:0] iz,oz,clo,chi;
     reg [17:0] wbase,bbase;
@@ -94,37 +93,37 @@ module cnn_core #(
     reg [11:0] a1_yx;
     reg [7:0] a1_ci; reg [8:0] a1_ch; reg [17:0] a1_w;
     reg a2_v,a2_first,a2_last,a2_pad;
-    reg [12:0] a2_row;
-    reg [14:0] a2_ob;
+    reg [13:0] a2_row;
+    reg [15:0] a2_ob;
     reg [7:0] a2_ci; reg [8:0] a2_ch; reg [17:0] a2_w;
     reg a3_v,a3_first,a3_last,a3_pad;
-    reg [14:0] src_addr;
+    reg [15:0] src_addr;
     reg [2:0] a3_sel;
-    reg [14:0] a3_ob; reg [8:0] a3_ch;
+    reg [15:0] a3_ob; reg [8:0] a3_ch;
 
     // ---------------- MAC pipeline M1..M8 ----------------
     // p_*[k]: the MAC whose addresses were in A3 k edges ago
     reg p_v [1:7], p_first [1:7], p_last [1:7], p_pad [1:7], p_half [1:7];
     reg [2:0] p_sel [1:7];
-    reg [14:0] p_ob [1:7];
+    reg [15:0] p_ob [1:7];
     reg [8:0] p_ch [1:7];
-    // activation buffers: 8 byte lanes per 64-bit word (16 KiB, 8 KiB)
+    // activation buffers: 8 byte lanes per 64-bit word (64 KiB, 32 KiB)
     reg st_we;
-    reg [14:0] st_addr;
+    reg [15:0] st_addr;
     reg [7:0] st_data;
     wire [7:0] st_be = 8'd1 << st_addr[2:0];
-    (* ram_style="block" *) reg [63:0] amem [0:2047];
-    (* ram_style="block" *) reg [63:0] bmem [0:1023];
+    (* ram_style="block" *) reg [63:0] amem [0:8191];
+    (* ram_style="block" *) reg [63:0] bmem [0:4095];
     reg [63:0] aq1,aq2,bq1,bq2;
     always @(posedge clk) begin
-        for(integer b=0;b<8;b=b+1) if(st_we && dst_bank==1 && st_be[b]) amem[st_addr[13:3]][b*8 +: 8] <= st_data;
+        for(integer b=0;b<8;b=b+1) if(st_we && dst_bank==1 && st_be[b]) amem[st_addr[15:3]][b*8 +: 8] <= st_data;
     end
     always @(posedge clk) begin
-        for(integer b=0;b<8;b=b+1) if(st_we && dst_bank==2 && st_be[b]) bmem[st_addr[12:3]][b*8 +: 8] <= st_data;
+        for(integer b=0;b<8;b=b+1) if(st_we && dst_bank==2 && st_be[b]) bmem[st_addr[14:3]][b*8 +: 8] <= st_data;
     end
     always @(posedge clk) begin
-        aq1 <= amem[src_addr[13:3]]; aq2 <= aq1;
-        bq1 <= bmem[src_addr[12:3]]; bq2 <= bq1;
+        aq1 <= amem[src_addr[15:3]]; aq2 <= aq1;
+        bq1 <= bmem[src_addr[14:3]]; bq2 <= bq1;
     end
     wire [63:0] src_word = src_bank==1 ? aq2 : src_bank==2 ? bq2 : {32'b0,image_q};
     wire [7:0] src_byte = src_word[p_sel[2]*8 +: 8];
@@ -138,7 +137,7 @@ module cnn_core #(
     reg signed [31:0] sr [0:7];
     reg [3:0] fcnt;                  // lanes still to feed
     reg [2:0] fl;
-    reg [14:0] f_ob; reg [8:0] f_ch;
+    reg [15:0] f_ob; reg [8:0] f_ch;
     wire fv = fcnt!=0;
 
     // LUT ROMs preserve scarce block RAM for weights and MicroBlaze memory.
@@ -154,31 +153,31 @@ module cnn_core #(
     // ---------------- requantization pipeline R1..R13 ----------------
     reg r_v [1:13];
     reg [2:0] r_l [1:13];
-    reg [14:0] r_ob [1:13];
+    reg [15:0] r_ob [1:13];
     reg [11:0] r1_q;                 // qparams/biases index
     reg signed [31:0] r1_acc, r2_acc, r3_ab;
     reg [39:0] r2_qp;
     reg signed [31:0] r2_bias;
-    reg [9:0] pool [3:11];
+    reg [11:0] pool [3:11];
     reg [5:0] sc [3:9];
     reg signed [31:0] r3_q;
     reg signed [33:0] p00,p01,p10,p11;
     reg signed [63:0] s1,s2,product,rounded;
     reg signed [31:0] high7,high,t9,scaled,biased;
     reg signed [31:0] mask8,mask9,rem9,thr9;
-    reg [9:0] pool_round;
+    reg [11:0] pool_round;
     reg signed [7:0] final_byte;
     reg signed [7:0] stage_scores [0:3];
 
     // ---------------- layer 0 (QUANTIZE) ----------------
-    reg [11:0] pidx;                 // next word to read
+    reg [13:0] pidx;                 // next word to read
     reg q_v [0:3];
-    reg [11:0] q_i [0:3];
+    reg [13:0] q_i [0:3];
     reg [31:0] pix3;
 
     assign trace_valid = busy && (st_we || image_we);
     assign trace_layer = layer;
-    assign trace_addr = image_we ? image_waddr[14:0] : st_addr;
+    assign trace_addr = image_we ? image_waddr[15:0] : st_addr;
     assign trace_bytes = image_we ? 3'd4 : 3'd1;
     assign trace_data = image_we ? image_wdata : {24'b0,st_data};
 
@@ -202,25 +201,25 @@ module cnn_core #(
         // ======== A2 ========
         a2_v <= a1_v; a2_first <= a1_first; a2_last <= a1_last;
         a2_pad <= (kind==1 || kind==2) &&
-            (a1_sy<0 || a1_sx<0 || a1_sy>=$signed({2'b0,ih}) || a1_sx>=$signed({2'b0,iw}));
+            (a1_sy<0 || a1_sx<0 || a1_sy>=$signed({1'b0,ih}) || a1_sx>=$signed({1'b0,iw}));
         a2_row <= ({6'b0,a1_sy[6:0]} << lgiw) + a1_sx[6:0];
-        a2_ob <= ({3'b0,a1_yx} << lgoc) + a1_ch;
+        a2_ob <= ({4'b0,a1_yx} << lgoc) + a1_ch;
         a2_ci <= a1_ci; a2_ch <= a1_ch; a2_w <= a1_w;
         // ======== A3: memory addresses ========
         a3_v <= a2_v; a3_first <= a2_first; a3_last <= a2_last; a3_pad <= a2_pad;
         a3_ob <= a2_ob; a3_ch <= a2_ch;
         param_addr <= a2_w;
         begin : srcaddr
-            reg [14:0] s;
+            reg [15:0] s;
             if(kind==4) s = a2_ci;
-            else if(kind==3) s = ({7'b0,a2_ci} << lgic) + a2_ch;
+            else if(kind==3) s = ({8'b0,a2_ci} << lgic) + a2_ch;
             else if(is3) s = a2_row*3 + a2_ci;
             else if(kind==2) s = ({2'b0,a2_row} << lgic) + a2_ch;
             else s = ({2'b0,a2_row} << lgic) + a2_ci;
             if(a2_pad) s = 0;
             src_addr <= s;
             a3_sel <= src_bank==0 ? {1'b0,s[1:0]} : s[2:0];
-            if(state!=RUN0) image_addr <= {3'b0,s};
+            if(state!=RUN0) image_addr <= {2'b0,s};
         end
         // ======== M1..M7 flags ========
         p_v[1] <= a3_v; p_first[1] <= a3_first; p_last[1] <= a3_last; p_pad[1] <= a3_pad;
@@ -262,7 +261,7 @@ module cnn_core #(
         r2_qp <= qparams[r1_q]; r2_bias <= biases[r1_q]; r2_acc <= r1_acc;
         // R3: bias (MEAN has none)
         r3_ab <= r2_acc + (kind==3 ? 32'sd0 : r2_bias);
-        r3_q <= r2_qp[31:0]; sc[3] <= -$signed(r2_qp[39:32]); pool[3] <= r2_acc[9:0];
+        r3_q <= r2_qp[31:0]; sc[3] <= -$signed(r2_qp[39:32]); pool[3] <= r2_acc[11:0];
         for(integer k=4;k<=9;k=k+1) sc[k] <= sc[k-1];
         for(integer k=4;k<=11;k=k+1) pool[k] <= pool[k-1];
         // R4: partial products;  R5, R6: their 64-bit sum
@@ -292,8 +291,9 @@ module cnn_core #(
         scaled <= t9 + ((kind==2 && rem9>thr9) ? 32'sd1 : 32'sd0);
         // R12: bias offset;  R13: clamp (or MEAN's rounding) -> stored byte
         biased <= scaled+oz;
-        pool_round <= pool[11]+10'd3;
-        if(kind==3) final_byte <= pool_round[9:2]-8'd128;
+        // TFLite int8 MEAN at this scale rounds (sum(q + 128) + 9) / 16.
+        pool_round <= pool[11]+12'd9;
+        if(kind==3) final_byte <= pool_round[11:4]-8'd128;
         else if(biased<clo) final_byte <= clo;
         else if(biased>chi) final_byte <= chi;
         else final_byte <= biased[7:0];
@@ -302,7 +302,7 @@ module cnn_core #(
         q_v[2] <= q_v[1]; q_i[2] <= q_i[1];
         q_v[3] <= q_v[2]; q_i[3] <= q_i[2];
         for(integer b=0;b<4;b=b+1) pix3[b*8 +: 8] <= pixels[image_q[b*8 +: 8]];
-        image_we <= busy && q_v[3]; image_waddr <= {4'b0,q_i[3],2'b0}; image_wdata <= pix3;
+        image_we <= busy && q_v[3]; image_waddr <= {2'b0,q_i[3],2'b0}; image_wdata <= pix3;
         q_v[0] <= 0;
         if(busy && st_we && layer==29) stage_scores[st_addr[1:0]] <= st_data;   // oc==4, ch==0
 
@@ -325,7 +325,7 @@ module cnn_core #(
                     state<=PREP1;
                 end
                 PREP1: begin
-                    cimax <= kind==2 ? 8'd0 : kind==3 ? 8'd3 : ic-1;
+                    cimax <= kind==2 ? 8'd0 : kind==3 ? 8'd15 : ic-1;
                     kxm <= kw-1; kym <= kh-1;
                     ohm1 <= oh-1; owm1 <= ow-1;
                     chlast <= oc<=8 ? 9'd0 : oc-9'd8;
@@ -347,10 +347,10 @@ module cnn_core #(
                 end
                 RUN0: begin
                     // one word per clock: read, LUT, write back (host port)
-                    image_addr <= {4'b0,pidx,2'b0};
+                    image_addr <= {2'b0,pidx,2'b0};
                     q_v[0] <= 1; q_i[0] <= pidx;
                     pidx <= pidx+1;
-                    if(pidx==3071) state<=WAIT;
+                    if(pidx==12287) state<=WAIT;
                 end
                 RUN: begin
                     if(gap!=0) gap<=gap-1;

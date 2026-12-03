@@ -12,8 +12,8 @@ module tb_wb_cnn;
         .i_wb_addr(addr),.i_wb_data(data),.i_wb_sel(sel),.o_wb_ack(ack),.o_wb_data(rd),.o_irq(irq),
         .i_px_we(px_we),.i_px_word(px_word));
     reg [31:0] constants [0:54897];
-    reg [31:0] image [0:3071];
-    reg [7:0] golden [0:200000];
+    reg [31:0] image [0:12287];
+    reg [7:0] golden [0:461059];
     reg [7:0] expect_scores [0:3];       // TFLite scores (fixtures/scores_N.mem)
     integer checked=0,frame=0,count=1;
     // +RECORD: frames >= 1 write their tensor stream to fixtures/golden_N.mem
@@ -48,11 +48,18 @@ module tb_wb_cnn;
         end
     end
     initial begin
-        if($value$plusargs("COUNT=%d",count)) begin end
+        if(!$value$plusargs("FRAMES%d",count) && !$value$plusargs("COUNT=%d",count)) begin
+            integer count_file;
+            count_file=$fopen("fixtures/count.txt","r");
+            if(count_file) begin
+                if($fscanf(count_file,"%d",count)!=1) $fatal(1,"invalid fixture count");
+                $fclose(count_file);
+            end
+        end
         if($test$plusargs("RECORD")) record=1;
         $readmemh("fixtures/constants.mem",constants);
         repeat(8) @(negedge clk); reset=0;
-        transfer(0,0,0,q); if(q!==32'h434e4e33) $fatal(1,"ID %h",q);
+        transfer(0,0,0,q); if(q!==32'h434e4e34) $fatal(1,"ID %h",q);
         wr(4096,32'h12345678);
         sel=5; wr(4096,32'haabbccdd); sel=15;
         transfer(0,4096,0,q); if(q!==32'h12bb56dd) $fatal(1,"SEL %h",q);
@@ -80,14 +87,14 @@ module tb_wb_cnn;
             checked=0;
             if(frame%2) begin
                 // Odd frames: load through the stream port (one word every 8 clocks)
-                for(integer i=0;i<3072;i=i+1) begin
+                for(integer i=0;i<12288;i=i+1) begin
                     @(negedge clk); px_we=1; px_word=image[i];
                     @(negedge clk); px_we=0;
                     repeat(6) @(negedge clk);
                 end
                 repeat(4) @(negedge clk);
             end else
-                for(integer i=0;i<3072;i=i+1) wr(4096+i*4,image[i]);
+                for(integer i=0;i<12288;i=i+1) wr(4096+i*4,image[i]);
             wr(4,1);
             if(frame==0) begin
                 // A stream word while busy is dropped (else the next START fails).
@@ -105,6 +112,7 @@ module tb_wb_cnn;
                     $fatal(1,"frame %0d score %0d: %0d, TFLite %0d",frame,i,$signed(q[7:0]),$signed(expect_scores[i]));
             end
             if(fd!=0) begin $fclose(fd); fd=0; end
+            if(checked != 461060) $fatal(1,"traced %0d bytes, expected 461060",checked);
             $display("FRAME %0d PASS: %0d tensor bytes %s, %0d cycles",frame,checked,
                 (record && frame>0) ? "recorded" : "match",dut.cycles);
             wr(16,3); if(irq) $fatal(1,"IRQ W1C");

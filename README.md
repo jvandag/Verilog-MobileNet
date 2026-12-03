@@ -1,16 +1,20 @@
 # FPGA Animal CNN
 
-This repository supports one deployment profile: **MobileNetV1-0.25**, 64x64 RGB,
-with **int8 weights/activations and int32 biases/accumulators**. Class IDs are
+The FPGA uses **MobileNetV1-0.25**, 128×128 RGB, with **int8
+weights/activations and int32 biases/accumulators**. Class IDs are
 `0=bird, 1=cat, 2=dog, 3=horse`. It is a 2D CNN using standard, depthwise, and
 pointwise convolutions, global average pooling, and a four-output classifier.
 
-The supplied integer model achieved **82.05% test accuracy** on 4,000 held-out
+The [seed 7 deployment bundle](models/mobilenet025-animals128-seed7/README.md)
+scored **93.25%** on its 800-image animal-photo test split. Its preprocessing
+matches 320×320 RGB565 uploads to the FPGA.
+
+The original 64×64 CIFAR model achieved **82.05% test accuracy** on 4,000 held-out
 CIFAR-10 animal images and **81.65% validation accuracy** on 2,000 images.
 CIFAR's native 32x32 photos are resized to 64x64 with PIL bilinear interpolation;
 upsampling does not add detail. The training split contains 18,000 images.
 
-## Run it
+## Run the original CIFAR model
 
 Bash on Linux/macOS (Python 3.11-3.13):
 
@@ -39,6 +43,8 @@ python -m pytest -q
 ## Repository contents
 
 - `software/animal_cnn/`: Keras training, integer conversion, evaluation, prediction.
+- `models/mobilenet025-animals128-seed7/integer/`: TFLite model, constants and
+  traces used by the current FPGA build.
 - `models/mobilenet025-cifar4/integer/`: full-integer TFLite reference, binary
   constants, quantization manifest, and intermediate golden vectors.
 - `models/mobilenet025-cifar4/model.keras`: **training checkpoint only**; retained
@@ -54,5 +60,5 @@ records the requests and decisions from this chat that led to the current model.
 The intended parent is [ECE544_Final_Project](https://github.com/CaseyRasor/ECE544_Final_Project).
 **SystemVerilog CNN RTL is in `rtl/`.** See [implementation and image tests](docs/rtl-implementation.md).
 The hardware plan targets its 100 MHz Wishbone bus and Nexys A7-100T.
-Measured utilization, routed timing and board results are recorded in the
-parent repository's `docs/cnn-implementation.md` and `docs/validation/cnn/`.
+The parent repository's README includes the full-system build instructions
+and earlier board measurements.
