@@ -31,21 +31,21 @@ def requantize(x, q, shift):
     return (int(x)*int(q)+(1 << (total_shift-1))) >> total_shift
 
 
-LANES = 8   # output channels per RTL MAC group (rtl/cnn_core.sv)
+LANES = 16  # output channels per RTL MAC group (rtl/cnn_core.sv)
 
 
 def lane_layout(raw, regions):
     """Interleave CONV_2D / FC weights for the LANES-wide MAC array.
 
     TFLite stores them [out_channel][kernel position][in_channel].  The RTL
-    reads one 64-bit ROM word per MAC cycle holding the weights of LANES
+    reads 128 bits of ROM per MAC cycle holding the weights of LANES
     consecutive output channels for the same (kernel position, in_channel),
     so each group of LANES output channels becomes [position][in][lane]:
 
         new[wbase + g*per*LANES + j*LANES + l] = old[wbase + (g*LANES + l)*per + j]
 
-    A layer with fewer than LANES output channels (the 4-class FC) uses
-    lanes = oc: 4 bytes per input channel, half a ROM word.
+    A layer with fewer than LANES output channels (the first CONV_2D's 8, the
+    4-class FC) uses lanes = oc: 8 or 4 bytes per input channel.
     The block keeps its size and offset, so biases and depthwise weights
     (already [position][channel]) are untouched.  The ROM therefore no longer
     equals constants.bin byte for byte; host readback sees this layout.
@@ -113,8 +113,10 @@ def compile_profile():
             weights = np.frombuffer(raw, dtype=np.int8, count=w['constant_bytes'], offset=wb)
             weights = weights.reshape(-1, oc).T if kind == 2 else weights.reshape(oc, -1)
             # The RTL computes LANES consecutive output channels at once and
-            # reads their weights as one aligned 64-bit word (the FC's 4 as half).
-            assert (oc % LANES == 0 or (kind == 4 and oc == 4)) and wb % 8 == 0, (n, oc, wb)
+            # reads their weights as 128 bits from an 8-byte aligned address
+            # (8 channels: the first CONV_2D and DEPTHWISE; the FC's 4: half of 64).
+            assert (oc % LANES == 0 or (kind in (1, 2) and oc == 8) or (kind == 4 and oc == 4)) \
+                and wb % 8 == 0, (n, oc, wb)
             if kind in (1, 4):
                 lane_regions.append((wb, oc, w['constant_bytes'] // oc))
             bias = np.frombuffer(raw, dtype='<i4', count=oc, offset=bb).astype(np.int64)
@@ -150,30 +152,46 @@ def compile_profile():
     mem(dest / 'weights.mem', np.frombuffer(raw,dtype='<u4'), 32)
     # Explicit 4 KiB banks keep synthesis from rounding the whole payload up
     # to a 256 KiB bank.  Simple dual port: 512 x 64-bit reads with the output
-    # register (DO_REG) on.  The engine and host readback share the read port.
+    # register (DO_REG) on.  The 64-bit words alternate between two sets of
+    # banks, E (even word index) and O (odd), so any two consecutive words
+    # (one 128-bit read) come from one E and one O bank in the same clock.
+    # The engine and host readback share the read port.
+    words64 = [raw[i:i+8].ljust(8, b'\0') for i in range(0, len(raw), 8)]
     banks=[]
-    for bank in range((len(raw)+4095)//4096):
-        block=raw[bank*4096:(bank+1)*4096].ljust(4096,b'\0')
+    for half, sel, adr in (('e', 0, 'ea'), ('o', 1, 'oa')):
+      data = b''.join(words64[sel::2])
+      for bank in range((len(data)+4095)//4096):
+        block=data[bank*4096:(bank+1)*4096].ljust(4096,b'\0')
         init=',\n'.join(f"    .INIT_{i:02X}(256'h{block[i*32:(i+1)*32][::-1].hex()})" for i in range(128))
         banks.append(f'''RAMB36E1 #(
     .RAM_MODE("SDP"),.SIM_DEVICE("7SERIES"),
     .READ_WIDTH_A(72),.WRITE_WIDTH_B(72),
     .DOA_REG(1),.DOB_REG(1),
 {init}
-) bank_{bank} (
+) bank_{half}{bank} (
     .CLKARDCLK(clk),.CLKBWRCLK(clk),
-    .ADDRARDADDR({{1'b0,addr[11:3],6'b0}}),
+    .ADDRARDADDR({{1'b0,{adr}[8:0],6'b0}}),
     .ADDRBWRADDR(16'b0),
-    .ENARDEN(addr[17:12]==6'd{bank}),
+    .ENARDEN({adr}[13:9]==5'd{bank}),
     .ENBWREN(1'b0),
-    .DOADO(words[{bank}][31:0]),.DOBDO(words[{bank}][63:32]),
+    .DOADO({half}words[{bank}][31:0]),.DOBDO({half}words[{bank}][63:32]),
     .DOPADOP(),.DOPBDOP(),.DIADI(32'b0),.DIBDI(32'b0),.DIPADIP(4'b0),.DIPBDIP(4'b0),
     .WEA(4'b0),.WEBWE(8'b0),.REGCEAREGCE(1'b1),.REGCEB(1'b1),
     .RSTRAMARSTRAM(1'b0),.RSTRAMB(1'b0),.RSTREGARSTREG(1'b0),.RSTREGB(1'b0),
     .CASCADEINA(1'b0),.CASCADEINB(1'b0),.CASCADEOUTA(),.CASCADEOUTB(),
     .INJECTDBITERR(1'b0),.INJECTSBITERR(1'b0),.DBITERR(),.SBITERR(),.ECCPARITY(),.RDADDRECC()
 );''')
+    assert len(banks) == 54, len(banks)   # rtl/cnn_weights.sv: 27 E + 27 O banks
     (dest/'cnn_weight_banks.vh').write_text('\n'.join(banks)+'\n', newline='\n')
+    # Simulation: start of each operator's output in the flat tensor stream
+    # (golden_N.mem), so the testbench can check stores by address.
+    bases, total = [], 0
+    for d in descriptors:
+        bases.append(total)
+        total += d['oh'] * d['ow'] * d['oc']
+    (dest/'cnn_tensors.vh').write_text(
+        f"localparam integer TENSOR_BYTES = {total};\n"
+        "localparam integer TENSOR_BASE [0:29] = '{" + ','.join(map(str, bases)) + "};\n", newline='\n')
     mem(dest / 'pixels.mem', np.asarray(m['input_pixel_lut'], dtype=np.int32)-128)
     (dest / 'profile.json').write_text(json.dumps(dict(model_sha256=m['model_sha256'], descriptors=descriptors,
         qparam_count=len(qparams), configuration='fixed ROM; rebuild bitstream to change profile'), indent=2)+'\n', newline='\n')
